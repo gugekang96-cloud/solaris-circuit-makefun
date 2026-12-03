@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SOLARIS CIRCUIT — Coastal &amp; Alpine Grand Prix</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <canvas id="game-canvas" aria-label="Solaris Circuit Race Canvas"></canvas>
+
+    <!-- In-Race HUD Layer -->
+    <div id="hud" class="hud hidden">
+      <!-- Top Left: Position & Lap -->
+      <div class="hud-panel hud-top-left">
+        <div class="pos-block">
+          <div class="pos-label">POS</div>
+          <div class="pos-value"><span id="hud-pos">1</span><span id="hud-pos-suffix" class="pos-suffix">ST</span><span id="hud-pos-total" class="pos-total">/6</span></div>
+        </div>
+        <div class="hud-divider"></div>
+        <div class="lap-block">
+          <div class="lap-label">LAP</div>
+          <div class="lap-value"><span id="hud-lap">1</span><span class="lap-total">/<span id="hud-lap-total">3</span></span></div>
+          <div id="hud-circuit-tag" class="circuit-tag">COSTA AZZURRA</div>
+        </div>
+      </div>
+
+      <!-- Top Center: Race Clock & Splits -->
+      <div class="hud-panel hud-top-center">
+        <div class="timing-row">
+          <div class="time-cell">
+            <span class="time-label">CURRENT</span>
+            <span id="hud-lap-time" class="time-val">00:00.00</span>
+          </div>
+          <div class="time-cell">
+            <span class="time-label">BEST LAP</span>
+            <span id="hud-best-lap" class="time-val accent">--:--.--</span>
+          </div>
+          <div class="time-cell">
+            <span class="time-label">TOTAL</span>
+            <span id="hud-total-time" class="time-val">00:00.00</span>
+          </div>
+        </div>
+        <div id="hud-sector-strip" class="sector-strip">
+          <span class="sector-pip" id="sector-pip-0">S1</span>
+          <span class="sector-pip" id="sector-pip-1">S2</span>
+          <span class="sector-pip" id="sector-pip-2">S3</span>
+          <span id="hud-delta-pill" class="delta-pill hidden">+0.00s</span>
+        </div>
+      </div>
+
+      <!-- Top Right: Minimap & Quick Controls -->
+      <div class="hud-top-right">
+        <div class="hud-panel minimap-panel">
+          <canvas id="minimap-canvas" width="168" height="140"></canvas>
+          <div class="minimap-caption" id="hud-mode-badge">GRAND PRIX</div>
+        </div>
+        <div class="hud-quick-btns">
+          <button id="btn-mute" class="icon-btn" title="Mute / Unmute Audio (M)">SFX ON</button>
+          <button id="btn-cam" class="icon-btn" title="Switch Camera Zoom (C)">CAM: DYN</button>
+          <button id="btn-mouse" class="icon-btn" title="Toggle Mouse Steering (V)">MOUSE: OFF</button>
+          <button id="btn-pause" class="icon-btn" title="Pause Race (P / Esc)">PAUSE</button>
+        </div>
+      </div>
+
+      <!-- Center Dynamic Callouts & Countdown -->
+      <div id="hud-countdown" class="countdown-banner hidden"></div>
+      <div id="hud-callout" class="callout-banner hidden"></div>
+      <div id="hud-wrong-way" class="wrong-way-banner hidden">WRONG WAY — TURN AROUND</div>
+
+      <!-- Bottom Left: Live Standings & Control Hint -->
+      <div class="hud-bottom-left">
+        <div id="hud-standings" class="hud-panel standings-panel">
+          <div class="standings-title">RACE ORDER</div>
+          <div id="standings-list" class="standings-list"></div>
+        </div>
+        <div class="controls-pill">
+          <span><b>WASD / ARROWS</b> Drive</span>
+          <span><b>SPACE</b> Drift Charge</span>
+          <span><b>SHIFT / E</b> Nitro</span>
+          <span><b>R</b> Restart</span>
+        </div>
+      </div>
+
+      <!-- Bottom Right: Tachometer, Speed, Gear & Nitro -->
+      <div class="hud-panel hud-bottom-right">
+        <canvas id="tacho-canvas" width="248" height="168"></canvas>
+      </div>
+    </div>
+
+    <!-- Title & Garage Overlay -->
+    <div id="menu-overlay" class="overlay">
+      <div class="menu-shell">
+        <header class="brand-header">
+          <div class="brand-badge">SOLARIS MOTORSPORT CHAMPIONSHIP</div>
+          <h1 class="brand-title">SOLARIS <span>CIRCUIT</span></h1>
+          <p class="brand-subtitle">Four sunlit &amp; twilight Grand Prix tracks. Master drift-boost apexes, slipstream drafting, and beat your own ghost.</p>
+        </header>
+
+        <div class="menu-grid">
+          <!-- Mode & Circuit Column -->
+          <section class="menu-card">
+            <div class="section-head">
+              <h2>1. RACE MODE</h2>
+              <span class="section-hint">3 Laps or Ghost Attack</span>
+            </div>
+            <div id="mode-selector" class="mode-pills">
+              <button class="mode-pill active" data-mode="grandprix">
+                <strong>GRAND PRIX CUP</strong>
+                <span>4-Track Championship vs 5 Rivals</span>
+              </button>
+              <button class="mode-pill" data-mode="quickrace">
+                <strong>SINGLE RACE</strong>
+                <span>3-Lap Pack Battle</span>
+              </button>
+              <button class="mode-pill" data-mode="timetrial">
+                <strong>TIME TRIAL</strong>
+                <span>Solo + Golden Ghost Car</span>
+              </button>
+            </div>
+
+            <div class="section-head" style="margin-top: 14px;">
+              <h2>2. SELECT CIRCUIT</h2>
+              <span id="circuit-record-label" class="section-hint">Track Best: --:--.--</span>
+            </div>
+            <div id="circuit-grid" class="circuit-grid"></div>
+          </section>
+
+          <!-- Car Garage Column -->
+          <section class="menu-card">
+            <div class="section-head">
+              <h2>3. SELECT MACHINE</h2>
+              <span class="section-hint">Distinct Physics &amp; Aero</span>
+            </div>
+            <div id="car-grid" class="car-grid"></div>
+
+            <div class="controls-summary">
+              <div><strong>DRIVE:</strong> WASD / Arrow Keys (or toggle Mouse Steer <b>V</b>)</div>
+              <div><strong>DRIFT BOOST:</strong> Hold <b>SPACE</b> in corners to charge Amber / Cyan / Solar sparks, release for turbo surge!</div>
+              <div><strong>NITRO OVERDRIVE:</strong> Press <b>SHIFT</b> or <b>E</b> (refills from drifting, slipstreaming &amp; apex clips).</div>
+            </div>
+
+            <div class="launch-row">
+              <button id="btn-start-race" class="primary-btn">START RACE</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- Pause Modal -->
+    <div id="pause-overlay" class="overlay hidden">
+      <div class="modal-card">
+        <div class="modal-eyebrow">RACE PAUSED</div>
+        <h2 class="modal-title" id="pause-circuit-name">COSTA AZZURRA</h2>
+        <div class="modal-actions">
+          <button id="btn-resume" class="primary-btn">RESUME RACE</button>
+          <button id="btn-restart-pause" class="secondary-btn">RESTART RACE</button>
+          <button id="btn-quit-menu" class="secondary-btn">BACK TO GARAGE</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Finish / Podium & Telemetry Modal -->
+    <div id="finish-overlay" class="overlay hidden">
+      <div class="finish-shell">
+        <div class="finish-header">
+          <div>
+            <div class="modal-eyebrow" id="finish-eyebrow">CHECKERED FLAG · COSTA AZZURRA</div>
+            <h2 class="finish-headline" id="finish-headline">1ST PLACE — VICTORY!</h2>
+          </div>
+          <div id="finish-trophy" class="trophy-badge">P1</div>
+        </div>
+
+        <div class="finish-stats-row">
+          <div class="stat-box">
+            <span class="stat-label">TOTAL TIME</span>
+            <strong id="fin-total-time">00:00.00</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">BEST LAP</span>
+            <strong id="fin-best-lap" class="accent">00:00.00</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">TOP SPEED</span>
+            <strong id="fin-top-speed">0 KM/H</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">DRIFT BOOSTS</span>
+            <strong id="fin-drift-count">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">APEX CLIPS</span>
+            <strong id="fin-apex-count">0</strong>
+          </div>
+        </div>
+
+        <div class="finish-columns">
+          <div class="finish-col">
+            <h3>RACE CLASSIFICATION</h3>
+            <table class="results-table">
+              <thead>
+                <tr><th>POS</th><th>DRIVER</th><th>MACHINE</th><th>TIME / GAP</th><th>PTS</th></tr>
+              </thead>
+              <tbody id="fin-results-body"></tbody>
+            </table>
+          </div>
+          <div class="finish-col">
+            <h3>LAP TELEMETRY</h3>
+            <div id="fin-lap-splits" class="lap-splits-box"></div>
+            <div id="fin-cup-panel" class="cup-panel hidden">
+              <h4>GRAND PRIX CUP STANDINGS</h4>
+              <div id="fin-cup-standings"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="finish-actions">
+          <button id="btn-next-race" class="primary-btn hidden">NEXT CIRCUIT</button>
+          <button id="btn-race-again" class="primary-btn">RACE AGAIN</button>
+          <button id="btn-finish-garage" class="secondary-btn">GARAGE &amp; CIRCUITS</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modular game architecture (classic script order works via both HTTP server and file://) -->
+  <script src="src/config.js"></script>
+  <script src="src/circuits.js"></script>
+  <script src="src/physics.js"></script>
+  <script src="src/ai.js"></script>
+  <script src="src/particles.js"></script>
+  <script src="src/feel.js"></script>
+  <script src="src/audio.js"></script>
+  <script src="src/renderer.js"></script>
+  <script src="src/hud.js"></script>
+  <script src="src/game.js"></script>
+</body>
+</html>
