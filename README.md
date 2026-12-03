@@ -1,5 +1,11 @@
 # Solaris Circuit
 
+[![make.fun · best-racing-game-20261202-2000](https://make.fun/badge/best-racing-game-20261202-2000.svg)](https://make.fun/bounty/best-racing-game-20261202-2000?utm_source=github&utm_medium=readme&utm_campaign=best-racing-game-20261202-2000)
+[![rank](https://make.fun/badge/best-racing-game-20261202-2000/gugekang96-cloud/solaris-circuit-makefun/rank.svg)](https://make.fun/bounty/best-racing-game-20261202-2000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-racing-game-20261202-2000)
+[![reward](https://make.fun/badge/best-racing-game-20261202-2000/gugekang96-cloud/solaris-circuit-makefun/reward.svg)](https://make.fun/bounty/best-racing-game-20261202-2000?utm_source=github&utm_medium=readme&utm_campaign=best-racing-game-20261202-2000)
+
+Entry for the [make.fun best racing game bounty](https://make.fun/bounty/best-racing-game-20261202-2000).
+
 A top-down grand prix racing game that runs entirely in the browser.
 No dependencies, no network requests, no build step — open
 `game/index.html` and race.
