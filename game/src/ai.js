@@ -1,164 +1,112 @@
-// Solaris Circuit — AI rival racing controller and Time Trial ghost recorder/playback
-window.Solaris = window.Solaris || {};
+// Solaris Circuit — AI drivers.
+// Each rival follows the spline racing line with a personal lane offset,
+// brakes to the precomputed corner speeds, drifts the tight ones when it
+// pays, and rubber-bands gently so the pack stays a race, not a parade.
+(function (global) {
+  'use strict';
 
-function createAiBrain(profile, index) {
-  return {
-    skill: profile.skill,
-    aggro: profile.aggro,
-    baseLane: profile.laneBias,
-    dynamicLane: profile.laneBias,
-    laneTimer: 1.5 + index * 0.45,
-    overtakeOffset: 0,
-    nitroCooldown: 2.0 + index * 0.7,
-  };
-}
+  var Circuits = global.Solaris.Circuits;
 
-function updateAiDriver(car, circuit, allCars, playerCar, dt, isAttractMode) {
-  const brain = car.ai;
-  if (!brain) return;
+  var DRIVERS = [
+    { name: 'K. Takahashi', car: 1, skill: 0.985, aggression: 0.62 },
+    { name: 'L. Moretti', car: 2, skill: 0.965, aggression: 0.55 },
+    { name: 'S. Lindqvist', car: 3, skill: 0.95, aggression: 0.48 },
+    { name: 'M. Delgado', car: 0, skill: 0.935, aggression: 0.58 },
+    { name: 'R. Voss', car: 2, skill: 0.915, aggression: 0.42 }
+  ];
 
-  const pts = circuit.points;
-  const n = circuit.count;
-  const halfW = circuit.halfWidth;
-
-  // Periodic subtle racing-line variation so packs stay lively
-  brain.laneTimer -= dt;
-  if (brain.laneTimer <= 0) {
-    brain.laneTimer = 1.8 + Math.random() * 2.2;
-    brain.dynamicLane = brain.baseLane + (Math.random() - 0.5) * 0.24;
+  function wrapAngle(a) {
+    while (a > Math.PI) a -= Math.PI * 2;
+    while (a < -Math.PI) a += Math.PI * 2;
+    return a;
   }
 
-  // Overtake detection: check if a slower car is directly ahead
-  let avoidShift = 0;
-  for (let i = 0; i < allCars.length; i++) {
-    const other = allCars[i];
-    if (other === car) continue;
-    const dx = other.x - car.x;
-    const dy = other.y - car.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist > 140 || dist < 1) continue;
+  // Returns an input object for Physics.stepCar.
+  function drive(car, circuit, dt, raceTime, playerProgress) {
+    var pts = circuit.points;
+    var count = circuit.count;
+    var idx = car.splineIndex;
+    var speed = Math.abs(car.speed);
 
-    const fwd = dx * Math.cos(car.angle) + dy * Math.sin(car.angle);
-    const side = -dx * Math.sin(car.angle) + dy * Math.cos(car.angle);
-    if (fwd > 12 && fwd < 125 && Math.abs(side) < 38) {
-      avoidShift += side >= 0 ? -0.52 : 0.52;
+    // Lookahead grows with speed; aim at a point on the racing line offset
+    // by this driver's preferred lane, wandering slowly for variety.
+    var look = Math.round(10 + speed * 0.045);
+    var target = pts[(idx + look) % count];
+    car.ai.wobble += dt * 0.35;
+    var lane = car.ai.laneOffset + Math.sin(car.ai.wobble) * 6;
+    var tx = target.x + target.nx * lane;
+    var ty = target.y + target.ny * lane;
+
+    var desired = Math.atan2(ty - car.y, tx - car.x);
+    var err = wrapAngle(desired - car.angle);
+    var steer = Math.max(-1, Math.min(1, err * 2.6));
+
+    // Corner speed: take the minimum recommendation over the braking zone.
+    var zone = Math.round(16 + speed * 0.05);
+    var rec = Infinity;
+    for (var i = 0; i < zone; i += 3) {
+      var r = pts[(idx + i) % count].recommendedSpeed;
+      if (r < rec) rec = r;
+    }
+    rec *= car.ai.skill;
+    // Gentle rubber banding around the player's progress.
+    var gap = car.progress - playerProgress;
+    if (gap > 900) rec *= 0.94;
+    else if (gap < -900) rec *= 1.05;
+
+    var throttle = 1;
+    if (speed > rec + 40) throttle = -0.85;
+    else if (speed > rec) throttle = 0;
+    if (Math.abs(err) > 1.15 && speed > 150) throttle = -0.5;
+
+    // Drift the tight corners when carrying real speed.
+    var curv = Math.abs(target.curvature);
+    var drift = curv > 0.0021 && speed > 320 && Math.abs(err) > 0.22 && car.ai.aggression > 0.45;
+
+    // Nitro on straights when the tank is healthy.
+    var nitro = curv < 0.001 && speed > 330 && car.nitro > 0.35 && Math.abs(err) < 0.18;
+
+    // Stuck recovery: if barely moving and not at the start, reverse out.
+    if (speed < 18 && raceTime > 4) {
+      car.ai.stuckTime = (car.ai.stuckTime || 0) + dt;
+    } else {
+      car.ai.stuckTime = 0;
+    }
+    if (car.ai.stuckTime > 1.4) {
+      return { throttle: -1, steer: -steer, drift: false, nitro: false };
+    }
+
+    return { throttle: throttle, steer: steer, drift: drift, nitro: nitro };
+  }
+
+  // Simple car-to-car separation so rivals don't stack into one sprite.
+  function separate(cars) {
+    for (var i = 0; i < cars.length; i++) {
+      for (var j = i + 1; j < cars.length; j++) {
+        var a = cars[i], b = cars[j];
+        var dx = b.x - a.x, dy = b.y - a.y;
+        var d2 = dx * dx + dy * dy;
+        var min = 30;
+        if (d2 < min * min && d2 > 0.01) {
+          var d = Math.sqrt(d2);
+          var push = (min - d) * 0.5;
+          var nx = dx / d, ny = dy / d;
+          a.x -= nx * push; a.y -= ny * push;
+          b.x += nx * push; b.y += ny * push;
+          var rel = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+          if (rel < 0) {
+            a.vx += nx * rel * 0.5; a.vy += ny * rel * 0.5;
+            b.vx -= nx * rel * 0.5; b.vy -= ny * rel * 0.5;
+          }
+        }
+      }
     }
   }
-  brain.overtakeOffset += (avoidShift - brain.overtakeOffset) * Math.min(1, dt * 4.5);
 
-  // Speed-adaptive lookahead point on circuit spline
-  const lookSteps = Math.max(7, Math.min(20, Math.round(7 + car.speed * 0.022)));
-  const targetIdx = (car.splineIndex + lookSteps) % n;
-  const farIdx = (car.splineIndex + lookSteps + 10) % n;
-  const targetPt = pts[targetIdx];
-  const farPt = pts[farIdx];
-
-  // Hug apex on curved sections
-  const apexBias = Math.abs(targetPt.curvature) > 0.0018
-    ? Math.sign(targetPt.curvature) * 0.42
-    : 0;
-
-  const laneFrac = Math.max(-0.68, Math.min(0.68, brain.dynamicLane * 0.55 + apexBias + brain.overtakeOffset));
-  const tx = targetPt.x + targetPt.nx * halfW * laneFrac;
-  const ty = targetPt.y + targetPt.ny * halfW * laneFrac;
-
-  const desiredAngle = Math.atan2(ty - car.y, tx - car.x);
-  let angleErr = desiredAngle - car.angle;
-  while (angleErr > Math.PI) angleErr -= Math.PI * 2;
-  while (angleErr < -Math.PI) angleErr += Math.PI * 2;
-
-  car.steer = Math.max(-1, Math.min(1, angleErr * 2.6));
-
-  // Cornering speed target + fair rubber-banding against player
-  let paceMul = brain.skill;
-  if (!isAttractMode && playerCar && !playerCar.finished && !car.finished) {
-    const gap = car.totalProgress - playerCar.totalProgress;
-    if (gap > 0.22) paceMul *= 0.92;
-    else if (gap < -0.20) paceMul *= 1.07;
-  }
-
-  const cornerSpeed = Math.min(targetPt.recommendedSpeed, farPt.recommendedSpeed * 1.06) * paceMul;
-  const absAngleErr = Math.abs(angleErr);
-
-  if (car.speed > cornerSpeed + 45 || absAngleErr > 0.72) {
-    car.throttle = 0.15;
-    car.brake = Math.min(1, (car.speed - cornerSpeed) / 140 + (absAngleErr > 0.8 ? 0.45 : 0));
-  } else if (car.speed > cornerSpeed) {
-    car.throttle = 0.62;
-    car.brake = 0;
-  } else {
-    car.throttle = 1.0;
-    car.brake = 0;
-  }
-
-  // Opportunistic drifting in tight sweepers for visual flair & speed
-  car.handbrake = absAngleErr > 0.44 && car.speed > 310 && Math.abs(targetPt.curvature) > 0.0022;
-
-  // Use nitro on straights when aligned
-  brain.nitroCooldown -= dt;
-  const onStraight = Math.abs(targetPt.curvature) < 0.0011 && Math.abs(farPt.curvature) < 0.0014 && absAngleErr < 0.18;
-  car.nitroInput = onStraight && car.nitro > 45 && brain.nitroCooldown <= 0;
-  if (car.nitroInput && car.nitro < 18) {
-    brain.nitroCooldown = 4.0;
-  }
-}
-
-// --- Ghost Car Recorder & Interpolated Player (Time Trial) ---
-function createGhostRecorder() {
-  return {
-    samples: [],
-    timer: 0,
-    interval: 0.08, // 12.5 Hz compact samples
+  global.Solaris = global.Solaris || {};
+  global.Solaris.AI = {
+    DRIVERS: DRIVERS,
+    drive: drive,
+    separate: separate
   };
-}
-
-function recordGhostSample(recorder, car, lapTime, dt) {
-  recorder.timer += dt;
-  if (recorder.samples.length === 0 || recorder.timer >= recorder.interval) {
-    recorder.timer = 0;
-    recorder.samples.push([
-      Math.round(lapTime * 1000) / 1000,
-      Math.round(car.x * 10) / 10,
-      Math.round(car.y * 10) / 10,
-      Math.round(car.angle * 1000) / 1000,
-    ]);
-  }
-}
-
-function sampleGhostAtTime(ghostSamples, lapTime) {
-  if (!ghostSamples || ghostSamples.length < 2) return null;
-  const last = ghostSamples[ghostSamples.length - 1];
-  const t = lapTime % Math.max(0.1, last[0]);
-
-  // Binary search bracket
-  let lo = 0;
-  let hi = ghostSamples.length - 1;
-  while (lo + 1 < hi) {
-    const mid = (lo + hi) >> 1;
-    if (ghostSamples[mid][0] <= t) lo = mid;
-    else hi = mid;
-  }
-
-  const a = ghostSamples[lo];
-  const b = ghostSamples[hi];
-  const span = Math.max(0.0001, b[0] - a[0]);
-  const f = Math.max(0, Math.min(1, (t - a[0]) / span));
-
-  let da = b[3] - a[3];
-  while (da > Math.PI) da -= Math.PI * 2;
-  while (da < -Math.PI) da += Math.PI * 2;
-
-  return {
-    x: a[1] + (b[1] - a[1]) * f,
-    y: a[2] + (b[2] - a[2]) * f,
-    angle: a[3] + da * f,
-  };
-}
-
-window.Solaris.AI = {
-  createAiBrain,
-  updateAiDriver,
-  createGhostRecorder,
-  recordGhostSample,
-  sampleGhostAtTime,
-};
+})(window);

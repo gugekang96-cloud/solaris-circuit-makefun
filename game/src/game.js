@@ -1,596 +1,442 @@
-// Solaris Circuit — Main race loop, state machine, input controller & persistence
-window.Solaris = window.Solaris || {};
+// Solaris Circuit — game orchestration.
+// Owns the state machine (garage attract mode -> countdown -> race ->
+// finish), keyboard input, the chase camera, lap/sector bookkeeping and
+// the fixed-timestep simulation loop that ties physics, AI, rendering
+// and the HUD together.
+(function (global) {
+  'use strict';
 
-(function bootSolarisCircuit() {
-  const { GAME_CONFIG, AI_RIVALS, getCarSpecById, formatRaceTime } = window.Solaris.Config;
-  const { CIRCUITS, getCircuitById, getGridSlotTransform } = window.Solaris.Circuits;
-  const { createCarEntity, stepCarPhysics, updateSlipstreamAndCollisions } = window.Solaris.Physics;
-  const { createAiBrain, updateAiDriver, createGhostRecorder, recordGhostSample, sampleGhostAtTime } = window.Solaris.AI;
-  const { createParticleSystem, clearParticles, emitCarEffects, emitCollisionSparks, emitFinishConfetti, updateParticles } = window.Solaris.Particles;
-  const { createGameFeel, snapCameraToCar, triggerScreenShake, triggerCallout, triggerSectorDelta, cycleCameraMode, updateGameFeel } = window.Solaris.Feel;
-  const { createAudioEngine, initAudioContext, toggleAudioMute, updateEngineAudio, playCountdownBeep, playDriftBoostSfx, playCollisionSfx, playApexChime, playLapChime, playFinishFanfare } = window.Solaris.Audio;
-  const { createTrackRenderer, renderWorldFrame } = window.Solaris.Renderer;
-  const { createHudController, buildMenuCards, updateLiveHud, showFinishModal } = window.Solaris.HUD;
+  var Circuits = global.Solaris.Circuits;
+  var Physics = global.Solaris.Physics;
+  var AI = global.Solaris.AI;
+  var Render = global.Solaris.Render;
+  var HUD = global.Solaris.HUD;
+  var AudioSys = global.Solaris.Audio;
 
-  const canvas = document.getElementById('game-canvas');
-  const ctx = canvas.getContext('2d');
-  const renderer = createTrackRenderer();
-  const particles = createParticleSystem();
-  const feel = createGameFeel();
-  const audio = createAudioEngine();
-  const hud = createHudController();
+  var VIEW = { w: 1280, h: 720 };
+  var CUP_POINTS = [25, 18, 15, 12, 10, 8];
+  var STEP = 1 / 60;
 
-  // Persistent personal records & ghost laps
-  let records = {};
-  let savedGhosts = {};
-  try {
-    records = JSON.parse(localStorage.getItem(GAME_CONFIG.storageKeyRecords) || '{}');
-    savedGhosts = JSON.parse(localStorage.getItem(GAME_CONFIG.storageKeyGhosts) || '{}');
-  } catch (_err) {
-    records = {};
-    savedGhosts = {};
-  }
+  var canvas = document.getElementById('game-canvas');
+  var ctx = canvas.getContext('2d');
 
-  function saveRecords() {
-    try {
-      localStorage.setItem(GAME_CONFIG.storageKeyRecords, JSON.stringify(records));
-      localStorage.setItem(GAME_CONFIG.storageKeyGhosts, JSON.stringify(savedGhosts));
-    } catch (_err) {
-      // Ignore storage quota errors in private browsing
-    }
-  }
+  var selection = { circuitIndex: 0, carIndex: 0, mode: 'gp' };
 
-  // Application state
-  const app = {
-    phase: 'menu', // menu | countdown | racing | paused | finished
-    mode: 'grandprix', // grandprix | quickrace | timetrial
-    selectedCircuitId: CIRCUITS[0].id,
-    selectedCarId: 'valkyrie',
-    circuit: CIRCUITS[0],
-    cars: [],
-    playerCar: null,
-    raceTime: 0,
-    countdownTimer: 0,
-    lastCountdownInt: 4,
-    goBannerTimer: 0,
-    cupIndex: 0,
-    cupPointsMap: {},
-    ghostRecorder: createGhostRecorder(),
-    activeGhostSamples: null,
-    mouseSteerEnabled: false,
-    mouseX: 0,
-    mouseDown: false,
+  var game = {
+    state: 'menu', // menu | countdown | race | pause | finish
+    race: null,
+    attract: null,
+    camMode: 'dyn',
+    keys: {},
+    countdownT: 0,
+    lastCountShown: -1
   };
 
-  // Keyboard & mouse state
-  const keys = Object.create(null);
+  // ---------- race setup ----------
 
-  window.addEventListener('keydown', (e) => {
-    keys[e.code] = true;
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
-      e.preventDefault();
-    }
-    initAudioContext(audio);
-
-    if (e.code === 'KeyP' || e.code === 'Escape') {
-      if (app.phase === 'racing' || app.phase === 'countdown') pauseRace();
-      else if (app.phase === 'paused') resumeRace();
-    } else if (e.code === 'KeyR' && (app.phase === 'racing' || app.phase === 'paused' || app.phase === 'finished')) {
-      startRace(app.selectedCircuitId, false);
-    } else if (e.code === 'KeyM') {
-      const muted = toggleAudioMute(audio);
-      document.getElementById('btn-mute').textContent = muted ? 'SFX OFF' : 'SFX ON';
-    } else if (e.code === 'KeyC') {
-      const label = cycleCameraMode(feel);
-      document.getElementById('btn-cam').textContent = `CAM: ${label}`;
-    } else if (e.code === 'KeyV') {
-      toggleMouseSteer();
-    }
-  });
-
-  window.addEventListener('keyup', (e) => {
-    keys[e.code] = false;
-  });
-
-  canvas.addEventListener('mousemove', (e) => {
-    const rect = canvas.getBoundingClientRect();
-    app.mouseX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
-  });
-
-  canvas.addEventListener('mousedown', (e) => {
-    if (e.button === 0) {
-      app.mouseDown = true;
-      initAudioContext(audio);
-    }
-  });
-
-  window.addEventListener('mouseup', () => {
-    app.mouseDown = false;
-  });
-
-  function toggleMouseSteer() {
-    app.mouseSteerEnabled = !app.mouseSteerEnabled;
-    const btn = document.getElementById('btn-mouse');
-    btn.textContent = app.mouseSteerEnabled ? 'MOUSE: ON' : 'MOUSE: OFF';
-    btn.classList.toggle('active', app.mouseSteerEnabled);
+  function totalLapsFor(circuit) {
+    if (selection.mode === 'sprint') return 2;
+    if (selection.mode === 'enduro') return 5;
+    return circuit.laps;
   }
 
-  function resizeCanvas() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.floor(window.innerWidth * dpr);
-    canvas.height = Math.floor(window.innerHeight * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  function placeOnGrid(cars, circuit) {
+    var start = circuit.points[0];
+    cars.forEach(function (car, i) {
+      var row = Math.floor(i / 2);
+      var col = i % 2 === 0 ? -1 : 1;
+      var back = 26 + row * 34;
+      var idx = ((circuit.count - Math.round(back / 14)) % circuit.count + circuit.count) % circuit.count;
+      var p = circuit.points[idx];
+      car.x = p.x + p.nx * col * 17;
+      car.y = p.y + p.ny * col * 17;
+      car.angle = Math.atan2(p.ty, p.tx);
+      car.vx = 0; car.vy = 0; car.speed = 0;
+      car.splineIndex = idx;
+      car.progress = -(row * 34 + 26);
+      car.lap = 0; // first crossing of the line starts lap 1
+      car.checkpoint = 0;
+      car.lapStart = 0;
+      car.lapTimes = [];
+      car.finished = false;
+      car.finishTime = 0;
+      car.topSpeedSeen = 0;
+      car.driftBoosts = 0;
+      car.apexClips = 0;
+      car.nitro = 0.45;
+      car.driftCharge = 0;
+      car.ai.laneOffset = (i % 3 - 1) * 11;
+    });
+    void start;
   }
-  window.addEventListener('resize', resizeCanvas);
-  resizeCanvas();
 
-  function getOrderedCars() {
-    return app.cars.slice().sort((a, b) => {
+  function buildRace(circuit, playerCarSpec, includePlayer) {
+    var cars = [];
+    var player = null;
+    if (includePlayer) {
+      player = Physics.createCar(playerCarSpec, 'You', true);
+      cars.push(player);
+    }
+    AI.DRIVERS.forEach(function (d) {
+      var car = Physics.createCar(Physics.CARS[d.car], d.name, false);
+      car.ai.skill = d.skill;
+      car.ai.aggression = d.aggression;
+      cars.push(car);
+    });
+    // Grid order: rivals ahead, player at the back for a proper fight.
+    var grid = cars.slice();
+    if (player) {
+      grid = cars.filter(function (c) { return c !== player; });
+      grid.push(player);
+    }
+    placeOnGrid(grid, circuit);
+    return {
+      circuit: circuit,
+      cars: cars,
+      player: player,
+      order: grid.slice(),
+      time: 0,
+      totalLaps: totalLapsFor(circuit),
+      finishedCount: 0
+    };
+  }
+
+  function startAttract() {
+    var circuit = Circuits.CIRCUITS[selection.circuitIndex];
+    game.attract = buildRace(circuit, null, false);
+    game.attract.time = 0;
+  }
+
+  function startRace() {
+    AudioSys.ensure();
+    var circuit = Circuits.CIRCUITS[selection.circuitIndex];
+    game.race = buildRace(circuit, Physics.CARS[selection.carIndex], true);
+    Render.clearFx();
+    document.getElementById('menu').classList.add('hidden');
+    document.getElementById('finish-overlay').classList.add('hidden');
+    document.getElementById('pause-overlay').classList.add('hidden');
+    document.getElementById('hud').classList.remove('hidden');
+    game.state = 'countdown';
+    game.countdownT = 3.4;
+    game.lastCountShown = -1;
+  }
+
+  function toGarage() {
+    game.state = 'menu';
+    game.race = null;
+    document.getElementById('hud').classList.add('hidden');
+    document.getElementById('finish-overlay').classList.add('hidden');
+    document.getElementById('pause-overlay').classList.add('hidden');
+    document.getElementById('menu').classList.remove('hidden');
+    HUD.setCountdown(null);
+    startAttract();
+  }
+
+  // ---------- input ----------
+
+  function playerInput() {
+    var k = game.keys;
+    var throttle = 0, steer = 0;
+    if (k['KeyW'] || k['ArrowUp']) throttle += 1;
+    if (k['KeyS'] || k['ArrowDown']) throttle -= 1;
+    if (k['KeyA'] || k['ArrowLeft']) steer -= 1;
+    if (k['KeyD'] || k['ArrowRight']) steer += 1;
+    return {
+      throttle: throttle,
+      steer: steer,
+      drift: !!k['Space'],
+      nitro: !!(k['ShiftLeft'] || k['ShiftRight'] || k['KeyE'])
+    };
+  }
+
+  window.addEventListener('keydown', function (e) {
+    game.keys[e.code] = true;
+    if (e.code === 'Space' || e.code.indexOf('Arrow') === 0) e.preventDefault();
+    if (e.code === 'Escape') {
+      if (game.state === 'race') pauseRace();
+      else if (game.state === 'pause') resumeRace();
+    }
+    if (e.code === 'KeyR' && game.state === 'race' && game.race) {
+      resetToTrack(game.race.player, game.race.circuit);
+    }
+  });
+  window.addEventListener('keyup', function (e) { game.keys[e.code] = false; });
+
+  function resetToTrack(car, circuit) {
+    var p = circuit.points[car.splineIndex];
+    car.x = p.x; car.y = p.y;
+    car.angle = Math.atan2(p.ty, p.tx);
+    car.vx = 0; car.vy = 0; car.speed = 0;
+  }
+
+  // ---------- race logic ----------
+
+  function surfaceFor(car, circuit) {
+    var proj = Circuits.projectOntoCircuit(circuit, car.x, car.y, car.splineIndex);
+    car.splineIndex = proj.index;
+    car.lateral = proj.lateral;
+    return proj.distance <= circuit.roadHalfWidth + 6 ? 'road' : 'offroad';
+  }
+
+  function updateProgress(car, circuit, race) {
+    var count = circuit.count;
+    var idx = car.splineIndex;
+    var prev = car._prevIndex == null ? idx : car._prevIndex;
+    var delta = idx - prev;
+    if (delta < -count / 2) delta += count;
+    if (delta > count / 2) delta -= count;
+    car._prevIndex = idx;
+    // Convert sample delta to world units using local segment length.
+    var p = circuit.points[idx];
+    var q = circuit.points[(idx + 1) % count];
+    car.progress += delta * Math.hypot(q.x - p.x, q.y - p.y);
+    car.wrongWay = delta < -2 && Math.abs(car.speed) > 60;
+
+    // Sector gates at 1/3 and 2/3 of the lap, start/finish at index 0.
+    var sector = Math.floor((idx / count) * 3);
+    if (sector > car.checkpoint) car.checkpoint = sector;
+    if (prev > count * 0.75 && idx < count * 0.25) {
+      // Crossed the line.
+      if (car.lap === 0) {
+        car.lap = 1;
+        car.lapStart = race.time;
+        car.checkpoint = 0;
+      } else if (car.checkpoint >= 2 || race.time < 5) {
+        var lapTime = race.time - car.lapStart;
+        car.lapTimes.push(lapTime);
+        car.lapStart = race.time;
+        car.lap++;
+        car.checkpoint = 0;
+        if (car.isPlayer && car.lap <= race.totalLaps) {
+          HUD.showCallout(car.lap === race.totalLaps ? 'FINAL LAP' : 'LAP ' + car.lap, 1.5);
+        }
+        if (car.lap > race.totalLaps && !car.finished) {
+          car.finished = true;
+          car.finishTime = race.time;
+          race.finishedCount++;
+        }
+      }
+    }
+    // Apex clips: passing close to the inside kerb at a corner apex.
+    if (Math.abs(car.lateral || 0) > circuit.roadHalfWidth - 12 &&
+        Math.abs(p.curvature) > 0.0022 && Math.abs(car.speed) > 260) {
+      if (!car._apexCool || race.time - car._apexCool > 2.5) {
+        car.apexClips++;
+        car._apexCool = race.time;
+      }
+    }
+  }
+
+  function rankCars(race) {
+    race.order = race.cars.slice().sort(function (a, b) {
       if (a.finished && b.finished) return a.finishTime - b.finishTime;
       if (a.finished) return -1;
       if (b.finished) return 1;
-      return b.totalProgress - a.totalProgress;
+      return b.progress - a.progress;
     });
   }
 
-  function setupAttractBackground(circuitId) {
-    app.circuit = getCircuitById(circuitId);
-    clearParticles(particles);
-    app.cars = [];
-    app.playerCar = null;
-
-    for (let i = 0; i < 6; i++) {
-      const rival = AI_RIVALS[i % AI_RIVALS.length];
-      const spec = getCarSpecById(rival.carId);
-      const slot = getGridSlotTransform(app.circuit, i);
-      const car = createCarEntity({
-        id: `demo_${i}`,
-        name: rival.name,
-        isPlayer: false,
-        spec,
-        primary: i === 0 ? '#e63946' : rival.primary,
-        secondary: i === 0 ? '#ffd166' : rival.secondary,
-        number: rival.number,
-        x: slot.x,
-        y: slot.y,
-        angle: slot.angle,
-        splineIndex: slot.splineIndex,
-        ai: createAiBrain({ ...rival, skill: 0.96 - i * 0.015 }, i),
+  function emitFx(car, dt) {
+    if (car.drifting && Math.abs(car.speed) > 140) {
+      var bx = car.x - Math.cos(car.angle) * 12;
+      var by = car.y - Math.sin(car.angle) * 12;
+      Render.addSkid(bx, by, car.angle);
+      Render.addParticle({
+        x: bx, y: by,
+        vx: -car.vx * 0.12 + (Math.random() - 0.5) * 30,
+        vy: -car.vy * 0.12 + (Math.random() - 0.5) * 30,
+        life: 0.7, max: 0.7, size: 5 + Math.random() * 5, color: '#cfd6de'
       });
-      app.cars.push(car);
     }
-    snapCameraToCar(feel, app.cars[0]);
+    if (car.offroad && Math.abs(car.speed) > 160) {
+      Render.addParticle({
+        x: car.x, y: car.y,
+        vx: -car.vx * 0.08, vy: -car.vy * 0.08,
+        life: 0.5, max: 0.5, size: 4 + Math.random() * 4, color: '#b99a6b'
+      });
+    }
+    void dt;
   }
 
-  function startRace(circuitId, resetCup) {
-    initAudioContext(audio);
-    app.selectedCircuitId = circuitId;
-    app.circuit = getCircuitById(circuitId);
-    clearParticles(particles);
-    app.cars = [];
-    app.raceTime = 0;
-    app.countdownTimer = 2.6;
-    app.lastCountdownInt = 4;
-    app.goBannerTimer = 0;
-    app.ghostRecorder = createGhostRecorder();
-    app.activeGhostSamples = savedGhosts[circuitId] || null;
-
-    if (resetCup) {
-      app.cupIndex = CIRCUITS.findIndex((c) => c.id === circuitId);
-      if (app.cupIndex < 0) app.cupIndex = 0;
-      app.cupPointsMap = { player: 0 };
-      AI_RIVALS.forEach((r, idx) => { app.cupPointsMap[`ai_${idx}`] = 0; });
-    }
-
-    const playerSpec = getCarSpecById(app.selectedCarId);
-    if (app.mode === 'timetrial') {
-      const slot = getGridSlotTransform(app.circuit, 0);
-      app.playerCar = createCarEntity({
-        id: 'player',
-        name: 'YOU',
-        isPlayer: true,
-        spec: playerSpec,
-        x: slot.x,
-        y: slot.y,
-        angle: slot.angle,
-        splineIndex: slot.splineIndex,
-      });
-      app.cars.push(app.playerCar);
-    } else {
-      // 5 AI rivals ahead (slots 0..4), player starts P6 (slot 5) for thrilling overtakes!
-      for (let i = 0; i < AI_RIVALS.length; i++) {
-        const rival = AI_RIVALS[i];
-        const spec = getCarSpecById(rival.carId);
-        const slot = getGridSlotTransform(app.circuit, i);
-        app.cars.push(createCarEntity({
-          id: `ai_${i}`,
-          name: rival.name,
-          isPlayer: false,
-          spec,
-          primary: rival.primary,
-          secondary: rival.secondary,
-          number: rival.number,
-          x: slot.x,
-          y: slot.y,
-          angle: slot.angle,
-          splineIndex: slot.splineIndex,
-          ai: createAiBrain(rival, i),
-        }));
+  function simulate(race, dt, withPlayer) {
+    race.time += dt;
+    var playerProgress = race.player ? race.player.progress : race.cars[0].progress;
+    race.cars.forEach(function (car) {
+      var surface = surfaceFor(car, race.circuit);
+      var input;
+      if (car.finished) {
+        input = { throttle: 0.4, steer: 0, drift: false, nitro: false };
+        // Finished cars cruise the racing line.
+        input = AI.drive(car, race.circuit, dt, race.time, playerProgress);
+        input.throttle = Math.min(input.throttle, 0.5);
+      } else if (car.isPlayer && withPlayer) {
+        input = playerInput();
+      } else {
+        input = AI.drive(car, race.circuit, dt, race.time, playerProgress);
       }
-      const pSlot = getGridSlotTransform(app.circuit, 5);
-      app.playerCar = createCarEntity({
-        id: 'player',
-        name: 'YOU',
-        isPlayer: true,
-        spec: playerSpec,
-        x: pSlot.x,
-        y: pSlot.y,
-        angle: pSlot.angle,
-        splineIndex: pSlot.splineIndex,
-      });
-      app.cars.push(app.playerCar);
-    }
-
-    snapCameraToCar(feel, app.playerCar);
-    app.phase = 'countdown';
-
-    hud.el.menuOverlay.classList.add('hidden');
-    hud.el.pauseOverlay.classList.add('hidden');
-    hud.el.finishOverlay.classList.add('hidden');
-    hud.el.hud.classList.remove('hidden');
+      Physics.stepCar(car, input, dt, surface);
+      updateProgress(car, race.circuit, race);
+      emitFx(car, dt);
+    });
+    AI.separate(race.cars);
+    rankCars(race);
   }
+
+  // ---------- camera ----------
+
+  var cam = { x: 0, y: 0, zoom: 1 };
+
+  function updateCamera(target, dt, snap) {
+    var lead = game.camMode === 'dyn' ? 0.35 : 0.12;
+    var tx = target.x + target.vx * lead;
+    var ty = target.y + target.vy * lead;
+    var speedRatio = Math.min(1, Math.abs(target.speed) / 640);
+    var targetZoom = game.camMode === 'dyn' ? 1.12 - speedRatio * 0.22 : 0.95;
+    if (snap) {
+      cam.x = tx; cam.y = ty; cam.zoom = targetZoom;
+      return;
+    }
+    var k = Math.min(1, dt * 4.5);
+    cam.x += (tx - cam.x) * k;
+    cam.y += (ty - cam.y) * k;
+    cam.zoom += (targetZoom - cam.zoom) * Math.min(1, dt * 2.2);
+  }
+
+  // ---------- pause / finish ----------
 
   function pauseRace() {
-    app.phase = 'paused';
-    hud.el.pauseCircuitName.textContent = app.circuit.name;
-    hud.el.pauseOverlay.classList.remove('hidden');
-    updateEngineAudio(audio, app.playerCar, false);
+    game.state = 'pause';
+    document.getElementById('pause-overlay').classList.remove('hidden');
+    AudioSys.setEngine(0, false, false);
   }
 
   function resumeRace() {
-    app.phase = 'racing';
-    hud.el.pauseOverlay.classList.add('hidden');
+    game.state = 'race';
+    document.getElementById('pause-overlay').classList.add('hidden');
   }
 
-  function returnToGarage() {
-    app.phase = 'menu';
-    hud.el.hud.classList.add('hidden');
-    hud.el.pauseOverlay.classList.add('hidden');
-    hud.el.finishOverlay.classList.add('hidden');
-    hud.el.menuOverlay.classList.remove('hidden');
-    updateEngineAudio(audio, app.playerCar, false);
-    refreshMenuUI();
-    setupAttractBackground(app.selectedCircuitId);
+  function finishRace() {
+    game.state = 'finish';
+    AudioSys.finishJingle();
+    AudioSys.setEngine(0, false, false);
+    HUD.showFinish(game.race, CUP_POINTS);
   }
 
-  function finishRaceForPlayer() {
-    app.phase = 'finished';
-    const ordered = getOrderedCars();
-    const rank = ordered.indexOf(app.playerCar) + 1;
+  // ---------- main loop ----------
 
-    emitFinishConfetti(particles, app.playerCar.x, app.playerCar.y);
-    playFinishFanfare(audio, rank === 1);
-    updateEngineAudio(audio, app.playerCar, false);
+  var lastTs = 0;
+  var accumulator = 0;
 
-    // Save personal record
-    const cid = app.circuit.id;
-    if (Number.isFinite(app.playerCar.bestLapTime)) {
-      if (!records[cid] || app.playerCar.bestLapTime < records[cid]) {
-        records[cid] = app.playerCar.bestLapTime;
-        saveRecords();
+  function frame(ts) {
+    requestAnimationFrame(frame);
+    if (!lastTs) lastTs = ts;
+    var frameDt = Math.min(0.1, (ts - lastTs) / 1000);
+    lastTs = ts;
+
+    if (game.state === 'menu') {
+      if (!game.attract) startAttract();
+      accumulator += frameDt;
+      while (accumulator >= STEP) {
+        simulate(game.attract, STEP, false);
+        accumulator -= STEP;
       }
+      var lead = game.attract.order[0];
+      updateCamera(lead, frameDt, false);
+      Render.stepFx(frameDt);
+      Render.drawScene(ctx, game.attract.circuit, game.attract.cars, cam, VIEW);
+      return;
     }
 
-    // Award Grand Prix Cup points
-    let cupStandings = null;
-    let hasNextCupRace = false;
-    if (app.mode === 'grandprix') {
-      ordered.forEach((c, idx) => {
-        const pts = GAME_CONFIG.cupPoints[idx] || 0;
-        app.cupPointsMap[c.id] = (app.cupPointsMap[c.id] || 0) + pts;
-      });
-      cupStandings = app.cars.map((c) => ({
-        id: c.id,
-        name: c.name,
-        isPlayer: c.isPlayer,
-        points: app.cupPointsMap[c.id] || 0,
-      })).sort((a, b) => b.points - a.points);
-      hasNextCupRace = app.cupIndex < CIRCUITS.length - 1;
+    var race = game.race;
+    if (!race) return;
+
+    if (game.state === 'countdown') {
+      game.countdownT -= frameDt;
+      var shown = Math.ceil(game.countdownT - 0.4);
+      if (shown !== game.lastCountShown && shown >= 0) {
+        game.lastCountShown = shown;
+        HUD.setCountdown(shown === 0 ? 'GO!' : String(shown));
+        AudioSys.countBeep(shown === 0);
+      }
+      if (game.countdownT <= 0) {
+        game.state = 'race';
+        HUD.setCountdown(null);
+        HUD.showCallout('GO!', 1.1);
+      }
+      updateCamera(race.player, frameDt, true);
+      Render.drawScene(ctx, race.circuit, race.cars, cam, VIEW);
+      HUD.updateHud(race, frameDt);
+      return;
     }
 
-    showFinishModal(hud, {
-      circuit: app.circuit,
-      playerCar: app.playerCar,
-      orderedCars: ordered,
-      mode: app.mode,
-      cupStandings,
-      hasNextCupRace,
+    if (game.state === 'race') {
+      accumulator += frameDt;
+      var steps = 0;
+      while (accumulator >= STEP && steps < 5) {
+        simulate(race, STEP, true);
+        accumulator -= STEP;
+        steps++;
+      }
+      if (steps === 5) accumulator = 0;
+      updateCamera(race.player, frameDt, false);
+      Render.stepFx(frameDt);
+      Render.drawScene(ctx, race.circuit, race.cars, cam, VIEW);
+      HUD.updateHud(race, frameDt);
+      AudioSys.setEngine(Math.min(1, Math.abs(race.player.speed) / 640), race.player.boosting, true);
+      if (race.player.finished) finishRace();
+      return;
+    }
+
+    if (game.state === 'pause' || game.state === 'finish') {
+      Render.drawScene(ctx, race.circuit, race.cars, cam, VIEW);
+      if (game.state === 'finish') HUD.updateHud(race, frameDt);
+    }
+  }
+
+  // ---------- wiring ----------
+
+  function bindButtons() {
+    document.getElementById('btn-resume').addEventListener('click', resumeRace);
+    document.getElementById('btn-restart').addEventListener('click', function () {
+      document.getElementById('pause-overlay').classList.add('hidden');
+      startRace();
+    });
+    document.getElementById('btn-quit-menu').addEventListener('click', toGarage);
+    document.getElementById('btn-finish-garage').addEventListener('click', toGarage);
+    document.getElementById('btn-race-again').addEventListener('click', startRace);
+    document.getElementById('btn-next-circuit').addEventListener('click', function () {
+      selection.circuitIndex = (selection.circuitIndex + 1) % Circuits.CIRCUITS.length;
+      startRace();
+    });
+    document.getElementById('btn-pause').addEventListener('click', function () {
+      if (game.state === 'race') pauseRace();
+    });
+    document.getElementById('btn-sfx').addEventListener('click', function (e) {
+      var on = AudioSys.toggle();
+      e.target.textContent = on ? 'SFX ON' : 'SFX OFF';
+    });
+    document.getElementById('btn-cam').addEventListener('click', function (e) {
+      game.camMode = game.camMode === 'dyn' ? 'fixed' : 'dyn';
+      e.target.textContent = 'CAM: ' + (game.camMode === 'dyn' ? 'DYN' : 'FIX');
     });
   }
 
-  const physicsCallbacks = {
-    onDriftTierUp(car, tier) {
-      if (!car.isPlayer) return;
-      const labels = ['', 'DRIFT TIER 1', 'DRIFT TIER 2', 'SOLAR DRIFT MAX!'];
-      const colors = ['', '#fbbf24', '#38bdf8', '#f472b6'];
-      triggerCallout(feel, labels[tier], colors[tier]);
-    },
-    onDriftRelease(car, tier) {
-      if (!car.isPlayer) return;
-      const labels = ['', 'TURBO SURGE!', 'SUPER BOOST!', 'SOLAR OVERDRIVE!'];
-      const colors = ['', '#fbbf24', '#38bdf8', '#f472b6'];
-      triggerCallout(feel, labels[tier], colors[tier]);
-      triggerScreenShake(feel, 3 + tier * 1.8);
-      playDriftBoostSfx(audio, tier);
-    },
-    onApexClip(car) {
-      if (!car.isPlayer) return;
-      triggerCallout(feel, 'PERFECT APEX! +NITRO', '#6ee7b7');
-      playApexChime(audio);
-    },
-    onWallHit(car, impact) {
-      emitCollisionSparks(particles, car.x, car.y, impact);
-      if (car.isPlayer) {
-        triggerScreenShake(feel, Math.min(10, impact / 32));
-        playCollisionSfx(audio, impact);
-      }
-    },
-    onCarCollision(a, b, mx, my, impact) {
-      emitCollisionSparks(particles, mx, my, impact);
-      if (a.isPlayer || b.isPlayer) {
-        triggerScreenShake(feel, Math.min(11, impact / 26));
-        playCollisionSfx(audio, impact);
-      }
-    },
-    onSector(car, sectorIdx, _secTime, delta) {
-      if (!car.isPlayer) return;
-      if (delta !== null) triggerSectorDelta(feel, delta);
-    },
-    onLapComplete(car, lapTime, isBest) {
-      if (car.isPlayer) {
-        // Save ghost recording if best lap on this track
-        if (isBest && app.ghostRecorder.samples.length > 10) {
-          savedGhosts[app.circuit.id] = app.ghostRecorder.samples.slice();
-          app.activeGhostSamples = savedGhosts[app.circuit.id];
-          saveRecords();
-        }
-        app.ghostRecorder = createGhostRecorder();
-      }
+  HUD.buildGarage(selection, {
+    onStart: startRace,
+    onChange: function () {
+      if (game.state === 'menu') startAttract();
+    }
+  });
+  bindButtons();
+  startAttract();
+  requestAnimationFrame(frame);
 
-      if (car.lap > GAME_CONFIG.totalLaps) {
-        car.finished = true;
-        car.finishTime = app.raceTime;
-        if (car.isPlayer) {
-          finishRaceForPlayer();
-        }
-      } else if (car.isPlayer) {
-        const isFinal = car.lap === GAME_CONFIG.totalLaps;
-        playLapChime(audio, isFinal);
-        triggerCallout(
-          feel,
-          isFinal ? 'FINAL LAP!' : (isBest ? `FASTEST LAP · ${formatRaceTime(lapTime)}` : `LAP ${car.lap} / ${GAME_CONFIG.totalLaps}`),
-          isFinal ? '#f87171' : '#fde68a'
-        );
-      }
-    },
+  global.Solaris = global.Solaris || {};
+  global.Solaris.Game = {
+    startRace: startRace,
+    toGarage: toGarage,
+    selection: selection,
+    state: function () { return game.state; },
+    race: function () { return game.race; }
   };
-
-  function applyPlayerInputs(car) {
-    const accel = keys.KeyW || keys.ArrowUp || (app.mouseSteerEnabled && app.mouseDown) ? 1 : 0;
-    const brake = keys.KeyS || keys.ArrowDown ? 1 : 0;
-    let steer = 0;
-    if (keys.KeyA || keys.ArrowLeft) steer -= 1;
-    if (keys.KeyD || keys.ArrowRight) steer += 1;
-
-    if (steer === 0 && app.mouseSteerEnabled) {
-      steer = Math.max(-1, Math.min(1, app.mouseX * 1.45));
-      if (Math.abs(steer) < 0.08) steer = 0;
-    }
-
-    car.throttle = accel;
-    car.brake = brake;
-    car.steer = steer;
-    car.handbrake = Boolean(keys.Space);
-    car.nitroInput = Boolean(keys.ShiftLeft || keys.ShiftRight || keys.KeyE);
-  }
-
-  function stepSimulation(dt) {
-    if (app.phase === 'menu') {
-      // Live background attract-mode race!
-      for (const car of app.cars) {
-        updateAiDriver(car, app.circuit, app.cars, null, dt, true);
-        stepCarPhysics(car, app.circuit, dt, app.raceTime, null);
-        emitCarEffects(particles, car, dt);
-      }
-      updateSlipstreamAndCollisions(app.cars, dt, null);
-      updateParticles(particles, dt);
-      updateGameFeel(feel, app.cars[0], dt);
-      return;
-    }
-
-    if (app.phase === 'paused') return;
-
-    if (app.phase === 'countdown') {
-      app.countdownTimer -= dt;
-      const sec = Math.ceil(app.countdownTimer);
-      if (sec < app.lastCountdownInt && sec >= 1 && sec <= 3) {
-        app.lastCountdownInt = sec;
-        playCountdownBeep(audio, false);
-      }
-      if (app.countdownTimer <= 0) {
-        app.phase = 'racing';
-        app.goBannerTimer = 0.85;
-        playCountdownBeep(audio, true);
-      }
-      updateGameFeel(feel, app.playerCar, dt);
-      return;
-    }
-
-    if (app.phase === 'racing') {
-      app.raceTime += dt;
-      if (app.goBannerTimer > 0) app.goBannerTimer = Math.max(0, app.goBannerTimer - dt);
-
-      for (const car of app.cars) {
-        if (car.isPlayer) {
-          applyPlayerInputs(car);
-        } else {
-          updateAiDriver(car, app.circuit, app.cars, app.playerCar, dt, false);
-        }
-        stepCarPhysics(car, app.circuit, dt, app.raceTime, physicsCallbacks);
-        emitCarEffects(particles, car, dt);
-      }
-
-      updateSlipstreamAndCollisions(app.cars, dt, physicsCallbacks);
-      if (app.playerCar) {
-        recordGhostSample(app.ghostRecorder, app.playerCar, app.playerCar.currentLapTime, dt);
-        updateEngineAudio(audio, app.playerCar, true);
-      }
-      updateParticles(particles, dt);
-      updateGameFeel(feel, app.playerCar, dt);
-      return;
-    }
-
-    if (app.phase === 'finished') {
-      // Let cars coast & confetti settle smoothly after finish
-      for (const car of app.cars) {
-        if (car.isPlayer) {
-          car.throttle = 0;
-          car.brake = 0.22;
-          car.steer = 0;
-          car.handbrake = false;
-          car.nitroInput = false;
-        } else {
-          updateAiDriver(car, app.circuit, app.cars, null, dt, true);
-          car.throttle *= 0.6;
-        }
-        stepCarPhysics(car, app.circuit, dt, app.raceTime, null);
-        emitCarEffects(particles, car, dt);
-      }
-      updateParticles(particles, dt);
-      updateGameFeel(feel, app.playerCar, dt);
-    }
-  }
-
-  function refreshMenuUI() {
-    buildMenuCards(
-      hud,
-      app.selectedCircuitId,
-      app.selectedCarId,
-      records,
-      (cid) => {
-        app.selectedCircuitId = cid;
-        refreshMenuUI();
-        setupAttractBackground(cid);
-      },
-      (carId) => {
-        app.selectedCarId = carId;
-        refreshMenuUI();
-      }
-    );
-  }
-
-  // Bind UI buttons
-  document.querySelectorAll('#mode-selector .mode-pill').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      app.mode = btn.dataset.mode;
-      document.querySelectorAll('#mode-selector .mode-pill').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-    });
-  });
-
-  document.getElementById('btn-start-race').addEventListener('click', () => {
-    startRace(app.selectedCircuitId, true);
-  });
-  document.getElementById('btn-resume').addEventListener('click', resumeRace);
-  document.getElementById('btn-restart-pause').addEventListener('click', () => startRace(app.selectedCircuitId, false));
-  document.getElementById('btn-quit-menu').addEventListener('click', returnToGarage);
-  document.getElementById('btn-race-again').addEventListener('click', () => startRace(app.selectedCircuitId, false));
-  document.getElementById('btn-finish-garage').addEventListener('click', returnToGarage);
-  document.getElementById('btn-next-race').addEventListener('click', () => {
-    app.cupIndex = Math.min(CIRCUITS.length - 1, app.cupIndex + 1);
-    startRace(CIRCUITS[app.cupIndex].id, false);
-  });
-
-  document.getElementById('btn-mute').addEventListener('click', () => {
-    initAudioContext(audio);
-    const muted = toggleAudioMute(audio);
-    document.getElementById('btn-mute').textContent = muted ? 'SFX OFF' : 'SFX ON';
-  });
-  document.getElementById('btn-cam').addEventListener('click', () => {
-    const label = cycleCameraMode(feel);
-    document.getElementById('btn-cam').textContent = `CAM: ${label}`;
-  });
-  document.getElementById('btn-mouse').addEventListener('click', toggleMouseSteer);
-  document.getElementById('btn-pause').addEventListener('click', () => {
-    if (app.phase === 'racing' || app.phase === 'countdown') pauseRace();
-    else if (app.phase === 'paused') resumeRace();
-  });
-
-  // Boot initial state
-  refreshMenuUI();
-  setupAttractBackground(app.selectedCircuitId);
-
-  // Main fixed-timestep RAF loop
-  let lastTs = performance.now();
-  let accumulator = 0;
-
-  function loop(now) {
-    const frameDt = Math.min(0.05, (now - lastTs) / 1000);
-    lastTs = now;
-    accumulator += frameDt;
-
-    const step = GAME_CONFIG.fixedDt;
-    while (accumulator >= step) {
-      stepSimulation(step);
-      accumulator -= step;
-    }
-
-    const ordered = getOrderedCars();
-    let countdownText = '';
-    let countdownGo = false;
-    let countdownStage = 0;
-    if (app.phase === 'countdown') {
-      const n = Math.max(1, Math.min(3, Math.ceil(app.countdownTimer)));
-      countdownText = String(n);
-      countdownStage = n;
-    } else if (app.phase === 'racing' && app.goBannerTimer > 0) {
-      countdownText = 'GO!';
-      countdownGo = true;
-      countdownStage = 'GO';
-    }
-
-    const ghostPose = (app.phase === 'racing' && app.mode === 'timetrial' && app.activeGhostSamples && app.playerCar)
-      ? sampleGhostAtTime(app.activeGhostSamples, app.playerCar.currentLapTime)
-      : null;
-
-    renderWorldFrame(renderer, ctx, window.innerWidth, window.innerHeight, {
-      circuit: app.circuit,
-      cars: app.cars,
-      orderedCars: ordered,
-      particles,
-      feel,
-      ghostPose,
-      countdownStage,
-      showBadges: app.phase !== 'menu',
-    });
-
-    if (app.phase !== 'menu' && app.playerCar) {
-      updateLiveHud(hud, {
-        playerCar: app.playerCar,
-        cars: app.cars,
-        orderedCars: ordered,
-        circuit: app.circuit,
-        raceTime: app.raceTime,
-        mode: app.mode,
-        totalLaps: GAME_CONFIG.totalLaps,
-        feel,
-        countdownText,
-        countdownGo,
-      });
-    }
-
-    requestAnimationFrame(loop);
-  }
-
-  requestAnimationFrame(loop);
-})();
+})(window);

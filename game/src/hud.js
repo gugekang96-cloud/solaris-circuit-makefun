@@ -1,452 +1,237 @@
-// Solaris Circuit — Motorsport HUD, analog-digital tachometer, minimap & menu controller
-window.Solaris = window.Solaris || {};
+// Solaris Circuit — HUD & menus.
+// Owns all DOM: garage pickers, in-race instruments (position, lap, sector
+// lights, race order, speedo, nitro gauge, minimap) and the finish modal.
+(function (global) {
+  'use strict';
 
-function createHudController() {
-  const el = {
-    hud: document.getElementById('hud'),
-    pos: document.getElementById('hud-pos'),
-    posSuffix: document.getElementById('hud-pos-suffix'),
-    posTotal: document.getElementById('hud-pos-total'),
-    lap: document.getElementById('hud-lap'),
-    lapTotal: document.getElementById('hud-lap-total'),
-    circuitTag: document.getElementById('hud-circuit-tag'),
-    lapTime: document.getElementById('hud-lap-time'),
-    bestLap: document.getElementById('hud-best-lap'),
-    totalTime: document.getElementById('hud-total-time'),
-    sectorPips: [
-      document.getElementById('sector-pip-0'),
-      document.getElementById('sector-pip-1'),
-      document.getElementById('sector-pip-2'),
-    ],
-    deltaPill: document.getElementById('hud-delta-pill'),
-    modeBadge: document.getElementById('hud-mode-badge'),
-    minimapCanvas: document.getElementById('minimap-canvas'),
-    tachoCanvas: document.getElementById('tacho-canvas'),
-    standingsPanel: document.getElementById('hud-standings'),
-    standingsList: document.getElementById('standings-list'),
-    countdown: document.getElementById('hud-countdown'),
-    callout: document.getElementById('hud-callout'),
-    wrongWay: document.getElementById('hud-wrong-way'),
+  function $(id) { return document.getElementById(id); }
 
-    menuOverlay: document.getElementById('menu-overlay'),
-    circuitGrid: document.getElementById('circuit-grid'),
-    carGrid: document.getElementById('car-grid'),
-    circuitRecordLabel: document.getElementById('circuit-record-label'),
-
-    pauseOverlay: document.getElementById('pause-overlay'),
-    pauseCircuitName: document.getElementById('pause-circuit-name'),
-
-    finishOverlay: document.getElementById('finish-overlay'),
-    finishEyebrow: document.getElementById('finish-eyebrow'),
-    finishHeadline: document.getElementById('finish-headline'),
-    finishTrophy: document.getElementById('finish-trophy'),
-    finTotalTime: document.getElementById('fin-total-time'),
-    finBestLap: document.getElementById('fin-best-lap'),
-    finTopSpeed: document.getElementById('fin-top-speed'),
-    finDriftCount: document.getElementById('fin-drift-count'),
-    finApexCount: document.getElementById('fin-apex-count'),
-    finResultsBody: document.getElementById('fin-results-body'),
-    finLapSplits: document.getElementById('fin-lap-splits'),
-    finCupPanel: document.getElementById('fin-cup-panel'),
-    finCupStandings: document.getElementById('fin-cup-standings'),
-    btnNextRace: document.getElementById('btn-next-race'),
-  };
-
-  return {
-    el,
-    minimapCtx: el.minimapCanvas.getContext('2d'),
-    tachoCtx: el.tachoCanvas.getContext('2d'),
-  };
-}
-
-function buildMenuCards(hud, selectedCircuitId, selectedCarId, records, onSelectCircuit, onSelectCar) {
-  const { CIRCUITS } = window.Solaris.Circuits;
-  const { CAR_SPECS, formatRaceTime } = window.Solaris.Config;
-
-  hud.el.circuitGrid.innerHTML = '';
-  for (const c of CIRCUITS) {
-    const btn = document.createElement('button');
-    btn.className = 'circuit-card' + (c.id === selectedCircuitId ? ' active' : '');
-    const best = records[c.id];
-    btn.innerHTML = `
-      <div class="circuit-card-top">
-        <span class="circuit-name">${c.name}</span>
-        <span class="circuit-diff">${c.difficulty}</span>
-      </div>
-      <div class="circuit-desc">${c.description}</div>
-      <div class="circuit-preview-row">
-        <span class="circuit-meta">${c.region}</span>
-        <span class="circuit-meta">BEST ${best ? formatRaceTime(best) : '--:--.--'}</span>
-      </div>
-    `;
-    btn.addEventListener('click', () => onSelectCircuit(c.id));
-    hud.el.circuitGrid.appendChild(btn);
+  function fmtTime(sec) {
+    if (!isFinite(sec) || sec == null) return '--:--.--';
+    var m = Math.floor(sec / 60);
+    var s = sec - m * 60;
+    return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s.toFixed(2);
   }
 
-  const selBest = records[selectedCircuitId];
-  hud.el.circuitRecordLabel.textContent = `Track Best: ${selBest ? formatRaceTime(selBest) : '--:--.--'}`;
-
-  hud.el.carGrid.innerHTML = '';
-  for (const spec of CAR_SPECS) {
-    const btn = document.createElement('button');
-    btn.className = 'car-card' + (spec.id === selectedCarId ? ' active' : '');
-    btn.innerHTML = `
-      <div class="car-head">
-        <span class="car-title">#${spec.number} ${spec.name}</span>
-        <span class="car-swatch" style="background: linear-gradient(90deg, ${spec.primary} 65%, ${spec.secondary} 65%);"></span>
-      </div>
-      <div class="car-role">${spec.role}</div>
-      <div class="stat-bar-row"><span class="stat-bar-label">SPD</span><div class="stat-bar-track"><div class="stat-bar-fill" style="width:${spec.stats.speed}%"></div></div></div>
-      <div class="stat-bar-row"><span class="stat-bar-label">ACC</span><div class="stat-bar-track"><div class="stat-bar-fill" style="width:${spec.stats.accel}%"></div></div></div>
-      <div class="stat-bar-row"><span class="stat-bar-label">GRP</span><div class="stat-bar-track"><div class="stat-bar-fill" style="width:${spec.stats.grip}%"></div></div></div>
-      <div class="stat-bar-row"><span class="stat-bar-label">DRF</span><div class="stat-bar-track"><div class="stat-bar-fill" style="width:${spec.stats.drift}%"></div></div></div>
-    `;
-    btn.addEventListener('click', () => onSelectCar(spec.id));
-    hud.el.carGrid.appendChild(btn);
-  }
-}
-
-function renderMinimap(hud, circuit, cars, playerCar) {
-  const ctx = hud.minimapCtx;
-  const w = hud.el.minimapCanvas.width;
-  const h = hud.el.minimapCanvas.height;
-  ctx.clearRect(0, 0, w, h);
-
-  const b = circuit.bounds;
-  const pad = 16;
-  const trackMinX = b.minX + 360;
-  const trackMaxX = b.maxX - 360;
-  const trackMinY = b.minY + 360;
-  const trackMaxY = b.maxY - 360;
-  const spanX = Math.max(1, trackMaxX - trackMinX);
-  const spanY = Math.max(1, trackMaxY - trackMinY);
-  const scale = Math.min((w - pad * 2) / spanX, (h - pad * 2) / spanY);
-  const offX = (w - spanX * scale) * 0.5 - trackMinX * scale;
-  const offY = (h - spanY * scale) * 0.5 - trackMinY * scale;
-
-  const mapX = (x) => x * scale + offX;
-  const mapY = (y) => y * scale + offY;
-
-  // Circuit outline
-  const pts = circuit.points;
-  ctx.beginPath();
-  for (let i = 0; i < pts.length; i += 2) {
-    const px = mapX(pts[i].x);
-    const py = mapY(pts[i].y);
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  }
-  ctx.closePath();
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
-  ctx.lineWidth = 7;
-  ctx.lineJoin = 'round';
-  ctx.stroke();
-  ctx.strokeStyle = '#94a3b8';
-  ctx.lineWidth = 3;
-  ctx.stroke();
-
-  // Start/finish marker
-  const s0 = pts[0];
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(mapX(s0.x) - 3.5, mapY(s0.y) - 3.5, 7, 7);
-
-  // Rival car dots
-  for (const car of cars) {
-    if (car === playerCar) continue;
-    ctx.fillStyle = car.primary;
-    ctx.beginPath();
-    ctx.arc(mapX(car.x), mapY(car.y), 3.3, 0, Math.PI * 2);
-    ctx.fill();
+  function ordinal(n) {
+    var s = ['TH', 'ST', 'ND', 'RD'];
+    var v = n % 100;
+    return n + (s[(v - 20) % 10] || s[v] || s[0]);
   }
 
-  // Highlighted player marker
-  if (playerCar) {
-    const px = mapX(playerCar.x);
-    const py = mapY(playerCar.y);
-    ctx.fillStyle = '#f6b73c';
-    ctx.beginPath();
-    ctx.arc(px, py, 5.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
+  // ---------- garage ----------
+
+  function buildGarage(state, callbacks) {
+    var Circuits = global.Solaris.Circuits.CIRCUITS;
+    var Cars = global.Solaris.Physics.CARS;
+    var modes = [
+      { id: 'gp', name: 'Grand Prix', sub: '3 laps, full 6-car grid, cup points on the line.' },
+      { id: 'sprint', name: 'Sprint', sub: '2 laps. Short, sharp, no room for mistakes.' },
+      { id: 'enduro', name: 'Endurance', sub: '5 laps. Tyre wear off, patience very much on.' }
+    ];
+
+    function card(title, sub, extra, selected, onClick) {
+      var el = document.createElement('div');
+      el.className = 'pick-card' + (selected ? ' selected' : '');
+      el.innerHTML = '<div class="card-title">' + title + '</div><div class="card-sub">' + sub + '</div>' + (extra || '');
+      el.addEventListener('click', onClick);
+      return el;
+    }
+
+    function render() {
+      var cl = $('circuit-list'); cl.innerHTML = '';
+      Circuits.forEach(function (c, i) {
+        cl.appendChild(card(c.name, c.country + ' — ' + c.blurb,
+          '<div class="stat-row"><span>LAPS <b>' + c.laps + '</b></span><span>PAR <b>' + c.par.toFixed(1) + 's</b></span><span>LENGTH <b>' + Math.round(c.length / 10) + 'm</b></span></div>',
+          state.circuitIndex === i, function () { state.circuitIndex = i; render(); callbacks.onChange(); }));
+      });
+      var carl = $('car-list'); carl.innerHTML = '';
+      Cars.forEach(function (c, i) {
+        carl.appendChild(card('<span class="swatch" style="background:' + c.color + '"></span>' + c.name, c.blurb,
+          '<div class="stat-row"><span>TOP <b>' + Math.round(c.topSpeed * 0.36) + ' km/h</b></span><span>GRIP <b>' + c.grip.toFixed(1) + '</b></span><span>DRIFT <b>' + c.drift.toFixed(2) + '</b></span></div>',
+          state.carIndex === i, function () { state.carIndex = i; render(); callbacks.onChange(); }));
+      });
+      var ml = $('mode-list'); ml.innerHTML = '';
+      modes.forEach(function (m) {
+        ml.appendChild(card(m.name, m.sub, '', state.mode === m.id, function () {
+          state.mode = m.id; render(); callbacks.onChange();
+        }));
+      });
+      var c = Circuits[state.circuitIndex];
+      var car = Cars[state.carIndex];
+      var laps = state.mode === 'sprint' ? 2 : state.mode === 'enduro' ? 5 : c.laps;
+      $('selection-summary').innerHTML =
+        'Racing <b>' + c.name + '</b> in the <b>' + car.name + '</b> — ' + laps + ' laps against 5 rivals.';
+    }
+
+    $('btn-start-race').addEventListener('click', callbacks.onStart);
+    render();
+    return { render: render };
   }
-}
 
-function renderTachometer(hud, car) {
-  const ctx = hud.tachoCtx;
-  const w = hud.el.tachoCanvas.width;
-  const h = hud.el.tachoCanvas.height;
-  ctx.clearRect(0, 0, w, h);
-  if (!car) return;
+  // ---------- in-race HUD ----------
 
-  const kmh = Math.round(car.speed * window.Solaris.Config.GAME_CONFIG.kmhScale);
-  const speedRatio = Math.min(1.18, car.speed / 650);
-  const gear = Math.max(1, Math.min(6, Math.floor(speedRatio * 5.2) + 1));
-  const gearFrac = (speedRatio * 5.2) - Math.floor(speedRatio * 5.2);
-  const rpmRatio = Math.min(1, 0.16 + gearFrac * 0.72 + (car.nitroActive ? 0.16 : 0));
+  var calloutTimer = 0;
 
-  // Main RPM Arc Dial
-  const cx = 148;
-  const cy = 92;
-  const r = 64;
-  const startA = Math.PI * 0.78;
-  const endA = Math.PI * 2.18;
-  const sweep = endA - startA;
+  function showCallout(text, seconds) {
+    var el = $('callout');
+    el.textContent = text;
+    el.classList.remove('hidden');
+    calloutTimer = seconds || 1.6;
+  }
 
-  // Dial background arc
-  ctx.beginPath();
-  ctx.arc(cx, cy, r, startA, endA);
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
-  ctx.lineWidth = 11;
-  ctx.lineCap = 'round';
-  ctx.stroke();
-
-  // Redline zone
-  ctx.beginPath();
-  ctx.arc(cx, cy, r, startA + sweep * 0.80, endA);
-  ctx.strokeStyle = 'rgba(239, 68, 68, 0.36)';
-  ctx.lineWidth = 11;
-  ctx.stroke();
-
-  // Active RPM arc
-  const activeEnd = startA + sweep * rpmRatio;
-  const grad = ctx.createLinearGradient(cx - r, cy, cx + r, cy);
-  grad.addColorStop(0, '#38bdf8');
-  grad.addColorStop(0.65, '#f6b73c');
-  grad.addColorStop(1, '#ef4444');
-  ctx.beginPath();
-  ctx.arc(cx, cy, r, startA, activeEnd);
-  ctx.strokeStyle = grad;
-  ctx.lineWidth = 11;
-  ctx.lineCap = 'round';
-  ctx.stroke();
-
-  // Digital KM/H speed readout (crystal clear in screenshots!)
-  ctx.fillStyle = '#ffffff';
-  ctx.font = '900 36px Bahnschrift, Segoe UI, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(String(kmh), cx, cy - 2);
-
-  ctx.fillStyle = '#9bb0c7';
-  ctx.font = '800 10px Bahnschrift, Segoe UI, sans-serif';
-  ctx.fillText('KM/H', cx, cy + 20);
-
-  // Gear pill
-  ctx.fillStyle = car.nitroActive ? '#38bdf8' : '#f6b73c';
-  ctx.beginPath();
-  ctx.roundRect(cx - 22, cy + 32, 44, 21, 5);
-  ctx.fill();
-  ctx.fillStyle = '#0f172a';
-  ctx.font = '900 12px Bahnschrift, Segoe UI, sans-serif';
-  ctx.fillText(`G${gear}`, cx, cy + 43);
-
-  // Left vertical NITRO gauge bar
-  const nx = 18;
-  const ny = 22;
-  const nw = 18;
-  const nh = 116;
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
-  ctx.beginPath();
-  ctx.roundRect(nx, ny, nw, nh, 6);
-  ctx.fill();
-
-  const fillH = Math.max(0, Math.min(nh, (car.nitro / 100) * nh));
-  const nGrad = ctx.createLinearGradient(0, ny + nh, 0, ny);
-  nGrad.addColorStop(0, '#0284c7');
-  nGrad.addColorStop(1, '#38bdf8');
-  ctx.fillStyle = car.nitroActive ? '#fde047' : nGrad;
-  ctx.beginPath();
-  ctx.roundRect(nx + 2, ny + nh - fillH + 2, nw - 4, Math.max(0, fillH - 4), 4);
-  ctx.fill();
-
-  ctx.fillStyle = '#7dd3fc';
-  ctx.font = '800 9px Bahnschrift, Segoe UI, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('NITRO', nx + nw * 0.5, ny + nh + 13);
-
-  // Drift Charge Tier indicator bar (bottom right under dial)
-  const tierNames = ['DRIFT READY', 'TIER 1 · AMBER', 'TIER 2 · CYAN', 'TIER 3 · SOLAR'];
-  const tierColors = ['#64748b', '#fbbf24', '#38bdf8', '#f472b6'];
-  const tier = car.driftTier;
-  ctx.fillStyle = tierColors[tier];
-  ctx.font = '800 10px Bahnschrift, Segoe UI, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(car.driftBoostTimer > 0 ? 'BOOST ACTIVE!' : tierNames[tier], cx, h - 9);
-}
-
-function updateLiveHud(hud, state) {
-  const { playerCar, orderedCars, circuit, raceTime, mode, totalLaps, feel, countdownText, countdownGo } = state;
-  const { formatRaceTime, ordinalSuffix } = window.Solaris.Config;
-
-  const rank = Math.max(1, orderedCars.indexOf(playerCar) + 1);
-  hud.el.pos.textContent = String(rank);
-  hud.el.posSuffix.textContent = ordinalSuffix(rank);
-  hud.el.posTotal.textContent = `/${orderedCars.length}`;
-  hud.el.lap.textContent = String(Math.min(playerCar.lap, totalLaps));
-  hud.el.lapTotal.textContent = String(totalLaps);
-  hud.el.circuitTag.textContent = circuit.name;
-  hud.el.modeBadge.textContent = mode === 'timetrial' ? 'TIME TRIAL' : (mode === 'grandprix' ? 'GRAND PRIX' : 'SINGLE RACE');
-
-  hud.el.lapTime.textContent = formatRaceTime(playerCar.currentLapTime);
-  hud.el.bestLap.textContent = formatRaceTime(playerCar.bestLapTime);
-  hud.el.totalTime.textContent = formatRaceTime(raceTime);
-
-  // Sector pips
-  for (let i = 0; i < 3; i++) {
-    const pip = hud.el.sectorPips[i];
-    pip.classList.remove('done', 'best');
-    if (playerCar.sectorTimes[i] !== null) {
-      const isBest = playerCar.sectorTimes[i] <= playerCar.bestSectors[i] + 0.001;
-      pip.classList.add(isBest ? 'best' : 'done');
+  function tickCallout(dt) {
+    if (calloutTimer > 0) {
+      calloutTimer -= dt;
+      if (calloutTimer <= 0) $('callout').classList.add('hidden');
     }
   }
 
-  // Live sector delta badge
-  if (feel.sectorDeltaTimer > 0 && feel.sectorDeltaText) {
-    hud.el.deltaPill.textContent = feel.sectorDeltaText;
-    hud.el.deltaPill.className = 'delta-pill ' + (feel.sectorDeltaFaster ? 'faster' : 'slower');
-  } else {
-    hud.el.deltaPill.className = 'delta-pill hidden';
+  function setCountdown(text) {
+    var el = $('countdown');
+    if (text == null) { el.classList.add('hidden'); return; }
+    el.textContent = text;
+    el.classList.remove('hidden');
   }
 
-  // Standings panel (hidden in solo Time Trial)
-  if (mode === 'timetrial') {
-    hud.el.standingsPanel.classList.add('hidden');
-  } else {
-    hud.el.standingsPanel.classList.remove('hidden');
-    const leaderProg = orderedCars[0].totalProgress;
-    let html = '';
-    for (let i = 0; i < orderedCars.length; i++) {
-      const c = orderedCars[i];
-      const gapSec = Math.max(0, (leaderProg - c.totalProgress) * circuit.parLap);
-      const gapLabel = i === 0 ? 'LEADER' : `+${gapSec.toFixed(1)}s`;
-      html += `
-        <div class="stand-row${c.isPlayer ? ' player' : ''}">
-          <span class="stand-left">
-            <span class="stand-pos">${i + 1}</span>
-            <span class="stand-swatch" style="background:${c.primary}"></span>
-            <span>${c.isPlayer ? 'YOU' : c.name}</span>
-          </span>
-          <span class="stand-gap">${gapLabel}</span>
-        </div>
-      `;
+  function updateHud(race, dt) {
+    tickCallout(dt);
+    var player = race.player;
+    var order = race.order;
+    var pos = order.indexOf(player) + 1;
+    $('hud-pos').innerHTML = ordinal(pos) + '<span class="hud-small">/' + order.length + '</span>';
+    $('hud-lap').textContent = Math.max(1, Math.min(player.lap, race.totalLaps)) + '/' + race.totalLaps;
+    $('hud-circuit-tag').textContent = race.circuit.name.toUpperCase();
+    $('hud-current').textContent = fmtTime(race.time - player.lapStart);
+    var best = player.lapTimes.length ? Math.min.apply(null, player.lapTimes) : null;
+    $('hud-best').textContent = fmtTime(best);
+    $('hud-total').textContent = fmtTime(race.time);
+    for (var s = 1; s <= 3; s++) {
+      var el = $('sector-' + s);
+      el.className = 'sector' + (player.checkpoint >= s ? ' done' : (player.checkpoint === s - 1 ? ' live' : ''));
     }
-    hud.el.standingsList.innerHTML = html;
-  }
-
-  // Countdown banner
-  if (countdownText) {
-    hud.el.countdown.textContent = countdownText;
-    hud.el.countdown.className = 'countdown-banner' + (countdownGo ? ' go' : '');
-  } else {
-    hud.el.countdown.className = 'countdown-banner hidden';
-  }
-
-  // Action callout banner
-  if (feel.calloutTimer > 0 && feel.calloutText) {
-    hud.el.callout.textContent = feel.calloutText;
-    hud.el.callout.style.color = feel.calloutColor;
-    hud.el.callout.classList.remove('hidden');
-  } else {
-    hud.el.callout.classList.add('hidden');
-  }
-
-  // Wrong-way warning
-  if (playerCar.wrongWayTimer > 0.9) {
-    hud.el.wrongWay.classList.remove('hidden');
-  } else {
-    hud.el.wrongWay.classList.add('hidden');
-  }
-
-  renderMinimap(hud, circuit, state.cars, playerCar);
-  renderTachometer(hud, playerCar);
-}
-
-function showFinishModal(hud, summary) {
-  const { formatRaceTime, ordinalSuffix, GAME_CONFIG } = window.Solaris.Config;
-  const { circuit, playerCar, orderedCars, mode, cupStandings, hasNextCupRace } = summary;
-  const rank = orderedCars.indexOf(playerCar) + 1;
-
-  hud.el.finishEyebrow.textContent = `CHECKERED FLAG · ${circuit.name}`;
-  if (mode === 'timetrial') {
-    hud.el.finishHeadline.textContent = `TIME TRIAL COMPLETE — BEST ${formatRaceTime(playerCar.bestLapTime)}`;
-    hud.el.finishTrophy.textContent = 'TT';
-  } else {
-    const verdict = rank === 1 ? 'VICTORY!' : (rank <= 3 ? 'PODIUM FINISH!' : 'RACE COMPLETE');
-    hud.el.finishHeadline.textContent = `${rank}${ordinalSuffix(rank)} PLACE — ${verdict}`;
-    hud.el.finishTrophy.textContent = `P${rank}`;
-  }
-
-  hud.el.finTotalTime.textContent = formatRaceTime(playerCar.finishTime);
-  hud.el.finBestLap.textContent = formatRaceTime(playerCar.bestLapTime);
-  hud.el.finTopSpeed.textContent = `${Math.round(playerCar.topSpeedKmh)} KM/H`;
-  hud.el.finDriftCount.textContent = String(playerCar.driftBoostCount);
-  hud.el.finApexCount.textContent = String(playerCar.apexCount);
-
-  // Classification table
-  const winnerTime = orderedCars[0].finishTime || playerCar.finishTime;
-  let rowsHtml = '';
-  orderedCars.forEach((c, idx) => {
-    const pts = mode === 'grandprix' ? (GAME_CONFIG.cupPoints[idx] || 0) : '-';
-    const timeStr = c.finished
-      ? (idx === 0 ? formatRaceTime(c.finishTime) : `+${Math.max(0, c.finishTime - winnerTime).toFixed(2)}s`)
-      : `+${Math.max(0.2, (orderedCars[0].totalProgress - c.totalProgress) * circuit.parLap).toFixed(2)}s`;
-    rowsHtml += `
-      <tr class="${c.isPlayer ? 'player-row' : ''}">
-        <td>${idx + 1}</td>
-        <td>${c.isPlayer ? 'YOU' : c.name}</td>
-        <td>${c.spec.name}</td>
-        <td>${timeStr}</td>
-        <td>${pts}</td>
-      </tr>
-    `;
-  });
-  hud.el.finResultsBody.innerHTML = rowsHtml;
-
-  // Lap splits
-  let splitsHtml = '';
-  playerCar.lapTimes.forEach((lt, idx) => {
-    const isBest = lt <= playerCar.bestLapTime + 0.001;
-    splitsHtml += `
-      <div class="lap-split-item${isBest ? ' best' : ''}">
-        <span>LAP ${idx + 1}${isBest ? ' ★ BEST' : ''}</span>
-        <span>${formatRaceTime(lt)}</span>
-      </div>
-    `;
-  });
-  hud.el.finLapSplits.innerHTML = splitsHtml;
-
-  // Grand Prix Cup standings if in championship mode
-  if (mode === 'grandprix' && cupStandings) {
-    hud.el.finCupPanel.classList.remove('hidden');
-    let cupHtml = '';
-    cupStandings.forEach((entry, i) => {
-      cupHtml += `
-        <div class="cup-row${entry.isPlayer ? ' player' : ''}">
-          <span>${i + 1}. ${entry.isPlayer ? 'YOU' : entry.name}</span>
-          <span>${entry.points} PTS</span>
-        </div>
-      `;
+    var ol = $('race-order');
+    ol.innerHTML = '';
+    order.forEach(function (car, i) {
+      var li = document.createElement('li');
+      if (car === player) li.className = 'me';
+      var gap;
+      if (i === 0) gap = 'LEADER';
+      else if (car.finished) gap = '+' + (car.finishTime - order[0].finishTime).toFixed(1) + 's';
+      else gap = '+' + Math.max(0, (order[0].progress - car.progress) / 260).toFixed(1) + 's';
+      li.innerHTML = '<span class="pos-num">' + (i + 1) + '</span><span>' +
+        (car.isPlayer ? 'YOU' : car.driver.toUpperCase()) + '</span><span class="gap">' + gap + '</span>';
+      ol.appendChild(li);
     });
-    hud.el.finCupStandings.innerHTML = cupHtml;
-  } else {
-    hud.el.finCupPanel.classList.add('hidden');
+    var kmh = Math.round(global.Solaris.Physics.speedKmh(player));
+    $('hud-speed').textContent = kmh;
+    $('hud-gear').textContent = 'G' + Math.max(1, Math.min(6, 1 + Math.floor(kmh / 42)));
+    $('nitro-fill').style.height = Math.round(player.nitro * 100) + '%';
+    var ds = $('hud-drift-state');
+    if (player.drifting) {
+      ds.textContent = 'DRIFTING +' + Math.round(player.driftCharge * 100) + '%';
+      ds.classList.add('hot');
+    } else if (player.boosting) {
+      ds.textContent = 'NITRO!';
+      ds.classList.add('hot');
+    } else {
+      ds.textContent = 'DRIFT READY';
+      ds.classList.remove('hot');
+    }
+    drawMinimap(race);
   }
 
-  if (hasNextCupRace) {
-    hud.el.btnNextRace.classList.remove('hidden');
-  } else {
-    hud.el.btnNextRace.classList.add('hidden');
+  function drawMinimap(race) {
+    var canvas = $('minimap-canvas');
+    var ctx = canvas.getContext('2d');
+    var circuit = race.circuit;
+    var W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    var b = circuit.bounds;
+    var pad = 16;
+    var tMinX = b.minX + 360, tMaxX = b.maxX - 360;
+    var tMinY = b.minY + 360, tMaxY = b.maxY - 360;
+    var spanX = Math.max(1, tMaxX - tMinX), spanY = Math.max(1, tMaxY - tMinY);
+    var scale = Math.min((W - pad * 2) / spanX, (H - pad * 2) / spanY);
+    var offX = (W - spanX * scale) * 0.5 - tMinX * scale;
+    var offY = (H - spanY * scale) * 0.5 - tMinY * scale;
+    function mx(x) { return x * scale + offX; }
+    function my(y) { return y * scale + offY; }
+    ctx.beginPath();
+    var pts = circuit.points;
+    for (var i = 0; i <= circuit.count; i++) {
+      var p = pts[i % circuit.count];
+      if (i === 0) ctx.moveTo(mx(p.x), my(p.y)); else ctx.lineTo(mx(p.x), my(p.y));
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    // Start marker.
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(mx(pts[0].x) - 3, my(pts[0].y) - 3, 6, 6);
+    race.cars.forEach(function (car) {
+      ctx.beginPath();
+      ctx.arc(mx(car.x), my(car.y), car.isPlayer ? 5.2 : 3.6, 0, Math.PI * 2);
+      ctx.fillStyle = car.isPlayer ? '#f6b73c' : car.spec.color;
+      ctx.fill();
+      if (car.isPlayer) {
+        ctx.strokeStyle = '#16100a';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
+    });
   }
 
-  hud.el.finishOverlay.classList.remove('hidden');
-}
+  // ---------- finish modal ----------
 
-window.Solaris.HUD = {
-  createHudController,
-  buildMenuCards,
-  updateLiveHud,
-  showFinishModal,
-};
+  function showFinish(race, cupPoints) {
+    var player = race.player;
+    var order = race.order;
+    var pos = order.indexOf(player) + 1;
+    $('finish-kicker').textContent = 'CHECKERED FLAG · ' + race.circuit.name.toUpperCase();
+    $('finish-title').textContent = ordinal(pos) + ' PLACE — RACE COMPLETE';
+    $('finish-badge').textContent = 'P' + pos;
+    $('fin-total').textContent = fmtTime(player.finishTime);
+    var best = player.lapTimes.length ? Math.min.apply(null, player.lapTimes) : null;
+    $('fin-best').textContent = fmtTime(best);
+    $('fin-top').textContent = Math.round(player.topSpeedSeen) + ' KM/H';
+    $('fin-drifts').textContent = player.driftBoosts;
+    $('fin-apex').textContent = player.apexClips;
+
+    var table = $('fin-table');
+    var html = '<tr><th>POS</th><th>DRIVER</th><th>MACHINE</th><th>TIME / GAP</th><th>PTS</th></tr>';
+    order.forEach(function (car, i) {
+      var t = i === 0 ? fmtTime(car.finishTime) : '+' + (car.finishTime - order[0].finishTime).toFixed(2) + 's';
+      html += '<tr' + (car.isPlayer ? ' class="me"' : '') + '><td>' + (i + 1) + '</td><td>' +
+        (car.isPlayer ? 'YOU' : car.driver.toUpperCase()) + '</td><td>' + car.spec.name.toUpperCase() +
+        '</td><td>' + t + '</td><td>' + cupPoints[i] + '</td></tr>';
+    });
+    table.innerHTML = html;
+
+    var lapsHtml = '';
+    player.lapTimes.forEach(function (lt, i) {
+      lapsHtml += '<div class="lap-line' + (lt === best ? ' best' : '') + '"><span>LAP ' + (i + 1) +
+        (lt === best ? ' ★ BEST' : '') + '</span><span>' + fmtTime(lt) + '</span></div>';
+    });
+    $('fin-laps').innerHTML = lapsHtml || '<div class="lap-line"><span>No completed laps</span><span>--</span></div>';
+
+    var cupHtml = '';
+    order.forEach(function (car, i) {
+      cupHtml += '<div class="cup-line' + (car.isPlayer ? ' me' : '') + '"><span>' + (i + 1) + '. ' +
+        (car.isPlayer ? 'YOU' : car.driver.toUpperCase()) + '</span><span>' + cupPoints[i] + ' PTS</span></div>';
+    });
+    $('fin-cup').innerHTML = cupHtml;
+    $('finish-overlay').classList.remove('hidden');
+  }
+
+  global.Solaris = global.Solaris || {};
+  global.Solaris.HUD = {
+    buildGarage: buildGarage,
+    updateHud: updateHud,
+    showFinish: showFinish,
+    showCallout: showCallout,
+    setCountdown: setCountdown,
+    fmtTime: fmtTime,
+    ordinal: ordinal
+  };
+})(window);
